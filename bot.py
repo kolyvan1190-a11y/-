@@ -7,9 +7,8 @@ from aiogram.filters import CommandStart
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
 import yt_dlp
 
-BOT_TOKEN = os.getenv("9260089561:AAHa7zVTRqXN6AQRJ-dN7W67bIbt2BsQZAA")
-if not BOT_TOKEN:
-    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+# Вставь свой токен прямо сюда в кавычки
+BOT_TOKEN = "9260089561:AAHa7zVTRqXN6AQRJ-dN7W67bIbt2BsQZAA"
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
