@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import shutil
 from urllib.parse import quote
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart
@@ -14,6 +15,11 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 video_links = {}
+# Храним путь к готовому MP3 по ID сообщения с аудио
+audio_files = {}
+# Ждём новое название от пользователя: user_id -> id сообщения с аудио
+waiting_rename = {}
+
 URL_REGEX = r"https?://[^\s]+"
 
 
@@ -42,8 +48,14 @@ def get_start_text() -> str:
     )
 
 
+def sanitize_filename(name: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name.strip())
+    return cleaned[:100] or "audio"
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
+    waiting_rename.pop(message.from_user.id, None)
     me = await bot.get_me()
     await message.answer(
         get_start_text(),
@@ -79,6 +91,41 @@ async def cb_back_start(callback: types.CallbackQuery):
         get_start_text(),
         reply_markup=get_start_keyboard(me.username)
     )
+
+
+@dp.message(F.text & ~F.text.regexp(URL_REGEX))
+async def handle_text(message: types.Message):
+    user_id = message.from_user.id
+    target_audio_msg_id = waiting_rename.get(user_id)
+    if not target_audio_msg_id:
+        return
+
+    src_path = audio_files.get(target_audio_msg_id)
+    if not src_path or not os.path.exists(src_path):
+        waiting_rename.pop(user_id, None)
+        await message.answer("❌ Файл устарел, скачай звук заново.")
+        return
+
+    new_title = message.text.strip()[:120]
+    if not new_title:
+        return
+
+    waiting_rename.pop(user_id, None)
+    safe_name = sanitize_filename(new_title)
+    renamed_path = os.path.join(
+        os.path.dirname(src_path) or ".",
+        f"{safe_name}_{message.message_id}.mp3"
+    )
+
+    try:
+        shutil.copyfile(src_path, renamed_path)
+        media = FSInputFile(renamed_path, filename=f"{safe_name}.mp3")
+        await message.answer_audio(audio=media, title=new_title)
+    except Exception as e:
+        await message.answer(f"❌ Ошибка:\n<code>{str(e)[:200]}</code>", parse_mode="HTML")
+    finally:
+        if os.path.exists(renamed_path):
+            os.remove(renamed_path)
 
 
 @dp.message(F.text.regexp(URL_REGEX))
@@ -170,18 +217,32 @@ async def cb_get_audio(callback: types.CallbackQuery):
             await status_msg.edit_text("❌ Не удалось вытащить звук.")
             return
 
+        rename_kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ Переименовать", callback_data="rename_audio")]
+        ])
+
         media = FSInputFile(downloaded_file)
-        await callback.message.answer_audio(audio=media)
+        sent_audio = await callback.message.answer_audio(audio=media, reply_markup=rename_kb)
+        audio_files[sent_audio.message_id] = downloaded_file
         await status_msg.delete()
         await callback.message.edit_reply_markup(reply_markup=None)
+        video_links.pop(msg_id, None)
 
     except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка:\n<code>{str(e)[:200]}</code>", parse_mode="HTML")
-
-    finally:
         if downloaded_file and os.path.exists(downloaded_file):
             os.remove(downloaded_file)
-        video_links.pop(msg_id, None)
+        await status_msg.edit_text(f"❌ Ошибка:\n<code>{str(e)[:200]}</code>", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "rename_audio")
+async def cb_rename_audio(callback: types.CallbackQuery):
+    audio_msg_id = callback.message.message_id
+    if audio_msg_id not in audio_files or not os.path.exists(audio_files[audio_msg_id]):
+        await callback.answer("Файл недоступен, скачай звук заново.", show_alert=True)
+        return
+
+    waiting_rename[callback.from_user.id] = audio_msg_id
+    await callback.answer("Напиши новое название сообщением")
 
 
 async def main():
