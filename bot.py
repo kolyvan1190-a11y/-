@@ -1,5 +1,4 @@
 import asyncio
-import io
 import json
 import os
 import re
@@ -19,11 +18,15 @@ import yt_dlp
 # Вставь свой токен бота в кавычки
 BOT_TOKEN = "9260089561:AAHa7zVTRqXN6AQRJ-dN7W67bIbt2BsQZAA"
 
-# Вставь свой числовой Telegram ID (например: 123456789)
-ADMIN_ID = 6664994954
+# Главный админ (твой числовой Telegram ID) — только он может добавлять/снимать других админов
+OWNER_ID = 6664994954
+
+# Стартовый список админов (туда можно сразу вписать себя и кента, а дальше рулить через /addadmin и /deladmin)
+INITIAL_ADMIN_IDS = [0]
 
 USERS_FILE = "users.json"
 STATS_FILE = "stats.json"
+ADMINS_FILE = "admins.json"
 YT_COOKIES_FILE = os.getenv("YT_COOKIES_FILE", "cookies.txt")
 START_TIME = time.time()
 
@@ -36,24 +39,31 @@ waiting_rename = {}
 waiting_broadcast = {}  # user_id -> {"mode": "normal" | "slow"}
 pending_broadcasts = {}  # draft_id -> {"text": str, "mode": "normal" | "slow"}
 waiting_import = set()
+waiting_support = set()  # user_ids, ожидающие текст обращения/предложки
+waiting_reply = {}  # admin_id -> target_user_id
 maintenance_mode = False
+notify_new_users = True
 
 URL_REGEX = r"https?://[^\s]+"
 YOUTUBE_REGEX = r"(https?://)?(www\.)?(youtube\.com|youtu\.be)/[^\s]+"
 
 
-def load_json(path: str, default: dict) -> dict:
+def load_json(path: str, default):
     if not os.path.exists(path):
-        return dict(default)
+        return json.loads(json.dumps(default))
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return data if isinstance(data, dict) else dict(default)
+            if isinstance(default, dict) and isinstance(data, dict):
+                return data
+            if isinstance(default, list) and isinstance(data, list):
+                return data
+            return json.loads(json.dumps(default))
     except Exception:
-        return dict(default)
+        return json.loads(json.dumps(default))
 
 
-def save_json(path: str, data: dict) -> None:
+def save_json(path: str, data) -> None:
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -61,8 +71,22 @@ def save_json(path: str, data: dict) -> None:
         pass
 
 
-users_db = load_json(USERS_FILE, {})
-stats_db = load_json(
+def load_admins() -> list[int]:
+    saved = load_json(ADMINS_FILE, [])
+    merged = []
+    for x in ([OWNER_ID] if OWNER_ID else []) + INITIAL_ADMIN_IDS + saved:
+        try:
+            uid = int(x)
+            if uid > 0 and uid not in merged:
+                merged.append(uid)
+        except Exception:
+            pass
+    return merged
+
+
+admins_list: list[int] = load_admins()
+users_db: dict = load_json(USERS_FILE, {})
+stats_db: dict = load_json(
     STATS_FILE,
     {
         "videos_downloaded": 0,
@@ -70,6 +94,10 @@ stats_db = load_json(
         "audio_renamed": 0,
     },
 )
+
+
+def save_admins() -> None:
+    save_json(ADMINS_FILE, admins_list)
 
 
 def save_users() -> None:
@@ -85,11 +113,67 @@ def inc_stat(key: str) -> None:
     save_stats()
 
 
-def track_user(user: types.User | None) -> None:
-    if not user:
+def is_owner(user_id: int | None) -> bool:
+    if not user_id:
+        return False
+    if OWNER_ID:
+        return user_id == OWNER_ID
+    return bool(admins_list and user_id == admins_list[0])
+
+
+def is_admin(user_id: int | None) -> bool:
+    if not user_id:
+        return False
+    return is_owner(user_id) or (user_id in admins_list)
+
+
+def format_user_tag(user: types.User | dict) -> str:
+    if isinstance(user, types.User):
+        uid = user.id
+        uname = f"@{user.username}" if user.username else "без юзернейма"
+        name = user.full_name or "Без имени"
+    else:
+        uid = user.get("id")
+        uname = f"@{user['username']}" if user.get("username") else "без юзернейма"
+        name = user.get("full_name") or "Без имени"
+    return f"{name} ({uname}) [<code>{uid}</code>]"
+
+
+async def notify_owner_about_admin(actor: types.User, action_text: str) -> None:
+    owner_target = OWNER_ID or (admins_list[0] if admins_list else 0)
+    if not owner_target or actor.id == owner_target:
         return
+    try:
+        await bot.send_message(
+            chat_id=owner_target,
+            text=f"🛡 <b>Действие админа</b> {format_user_tag(actor)}:\n{action_text}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
+async def notify_admins_new_user(user: types.User) -> None:
+    if not notify_new_users:
+        return
+    text = f"🆕 <b>Новый пользователь в боте:</b>\n{format_user_tag(user)}"
+    for aid in list(admins_list):
+        if aid == user.id:
+            continue
+        try:
+            await bot.send_message(chat_id=aid, text=text, parse_mode="HTML")
+            await asyncio.sleep(0.03)
+        except Exception:
+            pass
+
+
+def track_user(user: types.User | None) -> bool:
+    """Возвращает True, если пользователь появился в базе впервые."""
+    if not user:
+        return False
     uid = str(user.id)
     now = int(time.time())
+    is_new = uid not in users_db
     existing = users_db.get(uid, {})
     users_db[uid] = {
         "id": user.id,
@@ -101,10 +185,15 @@ def track_user(user: types.User | None) -> None:
         "banned": bool(existing.get("banned", False)),
     }
     save_users()
+    return is_new
 
 
-def is_admin(user_id: int | None) -> bool:
-    return bool(user_id and ADMIN_ID and user_id == ADMIN_ID)
+async def register_and_maybe_notify(user: types.User | None) -> None:
+    if not user:
+        return
+    is_new = track_user(user)
+    if is_new:
+        await notify_admins_new_user(user)
 
 
 def is_banned(user_id: int | None) -> bool:
@@ -147,7 +236,7 @@ def parse_imported_users(raw_text: str) -> list[dict]:
             continue
 
         m = re.match(
-            r"^\d+\.\s*(.+?)\s*\((@[^)\s]+|без юзернейма)\)\s*[—–-]\s*(\d+)\s*$",
+            r"^\d+\.\s*(.+?)\s*\((@[^)\s]+|без юзернейма)\)\s*[—–-]\s*(\d+)(?:\s*\[BAN\])?\s*$",
             line,
         )
         if m:
@@ -162,7 +251,7 @@ def parse_imported_users(raw_text: str) -> list[dict]:
                 "first_seen": now,
                 "last_seen": now,
                 "downloads": 0,
-                "banned": False,
+                "banned": "[BAN]" in line,
             }
             continue
 
@@ -193,7 +282,10 @@ def get_start_keyboard(bot_username: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📥 Как скачать", callback_data="how_to")],
-            [InlineKeyboardButton(text="ℹ️ О боте", callback_data="about_bot")],
+            [
+                InlineKeyboardButton(text="ℹ️ О боте", callback_data="about_bot"),
+                InlineKeyboardButton(text="💬 Поддержка", callback_data="support_open"),
+            ],
             [InlineKeyboardButton(text="🔗 Поделиться", url=share_url)],
         ]
     )
@@ -266,15 +358,147 @@ async def check_user_guard(event: types.Message | types.CallbackQuery) -> bool:
 async def cmd_start(message: types.Message):
     if not await check_user_guard(message):
         return
-    track_user(message.from_user)
+    await register_and_maybe_notify(message.from_user)
     waiting_rename.pop(message.from_user.id, None)
     waiting_broadcast.pop(message.from_user.id, None)
     waiting_import.discard(message.from_user.id)
+    waiting_support.discard(message.from_user.id)
+    waiting_reply.pop(message.from_user.id, None)
     me = await bot.get_me()
     await message.answer(
         get_start_text(),
         reply_markup=get_start_keyboard(me.username),
     )
+
+
+@dp.message(Command("addadmin"))
+async def cmd_addadmin(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+    track_user(message.from_user)
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer("Использование: <code>/addadmin 123456789</code>", parse_mode="HTML")
+        return
+
+    new_admin_id = int(parts[1].strip())
+    if new_admin_id not in admins_list:
+        admins_list.append(new_admin_id)
+        save_admins()
+    await message.answer(
+        f"👑 Админ добавлен: <code>{new_admin_id}</code>\nВсего админов: <b>{len(admins_list)}</b>",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(Command("deladmin"))
+async def cmd_deladmin(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+    track_user(message.from_user)
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer("Использование: <code>/deladmin 123456789</code>", parse_mode="HTML")
+        return
+
+    target_id = int(parts[1].strip())
+    if target_id == OWNER_ID:
+        await message.answer("Главного админа снять нельзя.")
+        return
+    if target_id not in admins_list:
+        await message.answer("Такого ID нет в списке админов.")
+        return
+
+    admins_list.remove(target_id)
+    save_admins()
+    await message.answer(f"🗑 Админ <code>{target_id}</code> удалён.", parse_mode="HTML")
+
+
+@dp.message(Command("admins"))
+async def cmd_admins(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    track_user(message.from_user)
+
+    lines = ["👑 <b>Список админов:</b>"]
+    for idx, aid in enumerate(admins_list, start=1):
+        role = " (главный)" if is_owner(aid) else ""
+        lines.append(f"{idx}. <code>{aid}</code>{role}")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("notify_new"))
+async def cmd_notify_new(message: types.Message):
+    global notify_new_users
+    if not is_admin(message.from_user.id):
+        return
+    track_user(message.from_user)
+
+    notify_new_users = not notify_new_users
+    state = "ВКЛЮЧЕНЫ ✅" if notify_new_users else "ВЫКЛЮЧЕНЫ 🔕"
+    await message.answer(f"Уведомления о новых юзерах: <b>{state}</b>", parse_mode="HTML")
+
+
+@dp.message(Command("msg"))
+async def cmd_msg(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    track_user(message.from_user)
+
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].strip().isdigit() or not parts[2].strip():
+        await message.answer(
+            "Использование: <code>/msg 123456789 Привет, как дела?</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    target_uid = int(parts[1].strip())
+    msg_text = parts[2].strip()
+
+    try:
+        await bot.send_message(
+            chat_id=target_uid,
+            text=f"📩 <b>Сообщение от администратора:</b>\n\n{msg_text}",
+            parse_mode="HTML",
+        )
+        await message.answer(f"✅ Отправлено пользователю <code>{target_uid}</code>.", parse_mode="HTML")
+        await notify_owner_about_admin(
+            message.from_user, f"написал пользователю <code>{target_uid}</code>: {msg_text[:120]}"
+        )
+    except Exception as e:
+        await message.answer(
+            f"❌ Не удалось отправить: <code>{str(e)[:200]}</code>", parse_mode="HTML"
+        )
+
+
+@dp.message(Command("top"))
+async def cmd_top(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    track_user(message.from_user)
+
+    ranked = sorted(
+        users_db.values(),
+        key=lambda u: int(u.get("downloads", 0)),
+        reverse=True,
+    )
+    top_users = [u for u in ranked if int(u.get("downloads", 0)) > 0][:10]
+
+    if not top_users:
+        await message.answer("🏆 Пока нет пользователей со скачиваниями.")
+        return
+
+    lines = ["🏆 <b>Топ-10 по скачиваниям:</b>\n"]
+    for idx, u in enumerate(top_users, start=1):
+        name = u.get("full_name") or "Без имени"
+        uname = f"@{u['username']}" if u.get("username") else "без юзернейма"
+        dl = int(u.get("downloads", 0))
+        lines.append(f"{idx}. {name} ({uname}) — <b>{dl}</b> шт. (<code>{u['id']}</code>)")
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("stats"))
@@ -384,6 +608,9 @@ async def run_import(admin_msg: types.Message, raw_text: str) -> None:
         f"новых добавлено: <b>{added}</b>, всего в базе: <b>{len(users_db)}</b>",
         parse_mode="HTML",
     )
+    await notify_owner_about_admin(
+        admin_msg.from_user, f"импортировал юзеров (распознано {len(parsed)}, новых {added})"
+    )
 
 
 @dp.message(Command("clean"))
@@ -398,7 +625,7 @@ async def cmd_clean(message: types.Message):
 
     for uid_str in list(users_db.keys()):
         uid = int(uid_str)
-        if uid == ADMIN_ID:
+        if is_admin(uid):
             continue
         checked += 1
         try:
@@ -420,6 +647,9 @@ async def cmd_clean(message: types.Message):
         f"🧹 Очистка завершена.\nПроверено: <b>{checked}</b>\nУдалено неактивных: <b>{removed}</b>\nОсталось в базе: <b>{len(users_db)}</b>",
         parse_mode="HTML",
     )
+    await notify_owner_about_admin(
+        message.from_user, f"запустил /clean (удалено неактивных: {removed})"
+    )
 
 
 @dp.message(Command("userinfo"))
@@ -430,7 +660,10 @@ async def cmd_userinfo(message: types.Message):
 
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        await message.answer("Использование: <code>/userinfo 123456789</code> или <code>/userinfo @username</code>", parse_mode="HTML")
+        await message.answer(
+            "Использование: <code>/userinfo 123456789</code> или <code>/userinfo @username</code>",
+            parse_mode="HTML",
+        )
         return
 
     target = parts[1].strip().lstrip("@").lower()
@@ -476,8 +709,8 @@ async def cmd_ban(message: types.Message):
         return
 
     uid = int(parts[1].strip())
-    if uid == ADMIN_ID:
-        await message.answer("Себя забанить нельзя.")
+    if is_admin(uid):
+        await message.answer("Админа забанить нельзя.")
         return
 
     uid_str = str(uid)
@@ -494,6 +727,7 @@ async def cmd_ban(message: types.Message):
     }
     save_users()
     await message.answer(f"🚫 Пользователь <code>{uid}</code> забанен.", parse_mode="HTML")
+    await notify_owner_about_admin(message.from_user, f"забанил пользователя <code>{uid}</code>")
 
 
 @dp.message(Command("unban"))
@@ -512,6 +746,9 @@ async def cmd_unban(message: types.Message):
         users_db[uid_str]["banned"] = False
         save_users()
         await message.answer(f"✅ Пользователь <code>{uid_str}</code> разбанен.", parse_mode="HTML")
+        await notify_owner_about_admin(
+            message.from_user, f"разбанил пользователя <code>{uid_str}</code>"
+        )
     else:
         await message.answer("❌ Такого ID нет в базе.")
 
@@ -524,8 +761,15 @@ async def cmd_maintenance(message: types.Message):
     track_user(message.from_user)
 
     maintenance_mode = not maintenance_mode
-    state_text = "ВКЛЮЧЁН 🛠 (бот отвечает юзерам о техработах)" if maintenance_mode else "ВЫКЛЮЧЕН ✅ (бот работает штатно)"
+    state_text = (
+        "ВКЛЮЧЁН 🛠 (бот отвечает юзерам о техработах)"
+        if maintenance_mode
+        else "ВЫКЛЮЧЕН ✅ (бот работает штатно)"
+    )
     await message.answer(f"Режим техработ: <b>{state_text}</b>", parse_mode="HTML")
+    await notify_owner_about_admin(
+        message.from_user, f"переключил режим техработ -> <b>{state_text}</b>"
+    )
 
 
 @dp.message(Command("status"))
@@ -544,6 +788,7 @@ async def cmd_status(message: types.Message):
         f"Аптайм: <b>{format_uptime(time.time() - START_TIME)}</b>\n"
         f"Техработы: <b>{maint_str}</b>\n"
         f"Юзеров в базе: <b>{len(users_db)}</b>\n"
+        f"Админов: <b>{len(admins_list)}</b>\n"
         f"Временных файлов: <b>{len(tmp_files)}</b> ({tmp_mb:.2f} МБ)",
         parse_mode="HTML",
     )
@@ -574,6 +819,9 @@ async def cmd_cleanup_tmp(message: types.Message):
         f"🗑 Удалено временных файлов: <b>{deleted_cnt}</b>\n"
         f"Освобождено: <b>{freed_mb:.2f} МБ</b>",
         parse_mode="HTML",
+    )
+    await notify_owner_about_admin(
+        message.from_user, f"очистил временные файлы ({deleted_cnt} шт., {freed_mb:.2f} МБ)"
     )
 
 
@@ -701,16 +949,49 @@ async def cb_bc_send(callback: types.CallbackQuery):
         f"Ошибок/блок: <b>{failed}</b>",
         parse_mode="HTML",
     )
+    await notify_owner_about_admin(
+        callback.from_user,
+        f"запустил рассылку ({draft['mode']}): доставлено {sent_ok}, ошибок {failed}",
+    )
+
+
+@dp.callback_query(F.data == "support_open")
+async def cb_support_open(callback: types.CallbackQuery):
+    if not await check_user_guard(callback):
+        return
+    await register_and_maybe_notify(callback.from_user)
+    waiting_support.add(callback.from_user.id)
+    await callback.message.edit_text(
+        "💬 <b>Поддержка / Предложка</b>\n\n"
+        "Напиши следующим сообщением свой вопрос, идею или жалобу — я передам админам.\n"
+        "Для отмены отправь /cancel.",
+        parse_mode="HTML",
+        reply_markup=get_back_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("reply_user:"))
+async def cb_reply_user(callback: types.CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        return
+    target_uid = int(callback.data.split(":", 1)[1])
+    waiting_reply[callback.from_user.id] = target_uid
+    await callback.answer("Напиши ответ сообщением")
+    await callback.message.answer(
+        f"✍️ Напиши ответ пользователю <code>{target_uid}</code> одним сообщением (или /cancel):",
+        parse_mode="HTML",
+    )
 
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-    track_user(message.from_user)
+    await register_and_maybe_notify(message.from_user)
     waiting_broadcast.pop(message.from_user.id, None)
     waiting_import.discard(message.from_user.id)
     waiting_rename.pop(message.from_user.id, None)
+    waiting_support.discard(message.from_user.id)
+    waiting_reply.pop(message.from_user.id, None)
     await message.answer("Отменено.")
 
 
@@ -718,7 +999,7 @@ async def cmd_cancel(message: types.Message):
 async def cb_how_to(callback: types.CallbackQuery):
     if not await check_user_guard(callback):
         return
-    track_user(callback.from_user)
+    await register_and_maybe_notify(callback.from_user)
     text = (
         "📥 <b>Как скачать видео или звук:</b>\n\n"
         "1. Скопируй ссылку на ролик в TikTok, Instagram Reels, VK или YouTube Shorts.\n"
@@ -734,7 +1015,7 @@ async def cb_how_to(callback: types.CallbackQuery):
 async def cb_about_bot(callback: types.CallbackQuery):
     if not await check_user_guard(callback):
         return
-    track_user(callback.from_user)
+    await register_and_maybe_notify(callback.from_user)
     text = (
         "ℹ️ <b>О боте:</b>\n\n"
         "Быстрый загрузчик медиа без рекламы, подписок и ограничений.\n"
@@ -749,7 +1030,8 @@ async def cb_about_bot(callback: types.CallbackQuery):
 async def cb_back_start(callback: types.CallbackQuery):
     if not await check_user_guard(callback):
         return
-    track_user(callback.from_user)
+    await register_and_maybe_notify(callback.from_user)
+    waiting_support.discard(callback.from_user.id)
     me = await bot.get_me()
     await callback.message.edit_text(
         get_start_text(),
@@ -761,8 +1043,27 @@ async def cb_back_start(callback: types.CallbackQuery):
 async def handle_text(message: types.Message):
     if not await check_user_guard(message):
         return
-    track_user(message.from_user)
+    await register_and_maybe_notify(message.from_user)
     user_id = message.from_user.id
+
+    if is_admin(user_id) and user_id in waiting_reply:
+        target_uid = waiting_reply.pop(user_id)
+        reply_text = message.text.strip()
+        try:
+            await bot.send_message(
+                chat_id=target_uid,
+                text=f"💬 <b>Ответ администратора:</b>\n\n{reply_text}",
+                parse_mode="HTML",
+            )
+            await message.answer(f"✅ Ответ отправлен юзеру <code>{target_uid}</code>.", parse_mode="HTML")
+            await notify_owner_about_admin(
+                message.from_user, f"ответил в поддержке юзеру <code>{target_uid}</code>"
+            )
+        except Exception as e:
+            await message.answer(
+                f"❌ Ошибка отправки ответа: <code>{str(e)[:200]}</code>", parse_mode="HTML"
+            )
+        return
 
     if is_admin(user_id) and user_id in waiting_import:
         waiting_import.discard(user_id)
@@ -772,6 +1073,41 @@ async def handle_text(message: types.Message):
     if is_admin(user_id) and user_id in waiting_broadcast:
         bc_cfg = waiting_broadcast.pop(user_id)
         await show_broadcast_preview(message, message.text, mode=bc_cfg.get("mode", "normal"))
+        return
+
+    if user_id in waiting_support:
+        waiting_support.discard(user_id)
+        ticket_text = message.text.strip()
+        reply_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="↩️ Ответить", callback_data=f"reply_user:{user_id}"
+                    )
+                ]
+            ]
+        )
+        delivered_any = False
+        for aid in list(admins_list):
+            try:
+                await bot.send_message(
+                    chat_id=aid,
+                    text=(
+                        f"📨 <b>Обращение в поддержку</b> от {format_user_tag(message.from_user)}:\n\n"
+                        f"{ticket_text}"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=reply_kb,
+                )
+                delivered_any = True
+                await asyncio.sleep(0.03)
+            except Exception:
+                pass
+
+        if delivered_any:
+            await message.answer("✅ Сообщение отправлено админам. Ожидай ответ.")
+        else:
+            await message.answer("⚠️ Сейчас нет доступных админов для приёма обращений.")
         return
 
     target_audio_msg_id = waiting_rename.get(user_id)
@@ -813,7 +1149,7 @@ async def handle_text(message: types.Message):
 async def handle_url(message: types.Message):
     if not await check_user_guard(message):
         return
-    track_user(message.from_user)
+    await register_and_maybe_notify(message.from_user)
     match = re.search(URL_REGEX, message.text)
     if not match:
         return
@@ -875,7 +1211,7 @@ async def handle_url(message: types.Message):
 async def cb_get_audio(callback: types.CallbackQuery):
     if not await check_user_guard(callback):
         return
-    track_user(callback.from_user)
+    await register_and_maybe_notify(callback.from_user)
     msg_id = callback.message.message_id
     url = video_links.get(msg_id)
 
@@ -938,7 +1274,7 @@ async def cb_get_audio(callback: types.CallbackQuery):
 async def cb_rename_audio(callback: types.CallbackQuery):
     if not await check_user_guard(callback):
         return
-    track_user(callback.from_user)
+    await register_and_maybe_notify(callback.from_user)
     audio_msg_id = callback.message.message_id
     if audio_msg_id not in audio_files or not os.path.exists(audio_files[audio_msg_id]):
         await callback.answer(
