@@ -8,6 +8,7 @@ import time
 from datetime import date, datetime
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -40,6 +41,9 @@ PLANS = {
 
 DONATE_AMOUNTS = [15, 30, 50, 100]
 URL_RE = re.compile(r"https?://\S+")
+USER_LINE_RE = re.compile(
+    r"^\s*\d+\.\s*(.+?)\s*\((@[^)]+|без юзернейма)\)\s*[—-]\s*(\d+)\s*$"
+)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -57,16 +61,17 @@ def is_admin(user_id: int) -> bool:
 
 def _load_data() -> dict:
     if not os.path.exists(DATA_FILE):
-        return {"users": {}, "subs": {}, "daily": {}}
+        return {"users": {}, "subs": {}, "daily": {}, "admins": []}
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         data.setdefault("users", {})
         data.setdefault("subs", {})
         data.setdefault("daily", {})
+        data.setdefault("admins", [])
         return data
     except (json.JSONDecodeError, OSError):
-        return {"users": {}, "subs": {}, "daily": {}}
+        return {"users": {}, "subs": {}, "daily": {}, "admins": []}
 
 
 def _save_data(data: dict) -> None:
@@ -80,6 +85,16 @@ def _save_data(data: dict) -> None:
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+def get_all_admin_ids(data: dict | None = None) -> set[int]:
+    d = data or _load_data()
+    extra = {int(x) for x in d.get("admins", []) if str(x).isdigit()}
+    return set(ADMIN_IDS) | extra
+
+
+def is_any_admin(user_id: int) -> bool:
+    return user_id in get_all_admin_ids()
 
 
 def register_user(message: Message) -> None:
@@ -134,7 +149,7 @@ def _get_today_record(data: dict, user_id: int) -> dict:
 
 async def check_limit(user_id: int) -> tuple[bool, int]:
     async with STORAGE_LOCK:
-        if is_admin(user_id) or has_active_sub(user_id):
+        if is_any_admin(user_id) or has_active_sub(user_id):
             return True, -1
         data = _load_data()
         rec = _get_today_record(data, user_id)
@@ -145,7 +160,7 @@ async def check_limit(user_id: int) -> tuple[bool, int]:
 
 async def consume_limit(user_id: int) -> int:
     async with STORAGE_LOCK:
-        if is_admin(user_id) or has_active_sub(user_id):
+        if is_any_admin(user_id) or has_active_sub(user_id):
             return -1
         data = _load_data()
         rec = _get_today_record(data, user_id)
@@ -157,7 +172,7 @@ async def consume_limit(user_id: int) -> int:
 
 async def refund_limit(user_id: int) -> None:
     async with STORAGE_LOCK:
-        if is_admin(user_id) or has_active_sub(user_id):
+        if is_any_admin(user_id) or has_active_sub(user_id):
             return
         data = _load_data()
         rec = _get_today_record(data, user_id)
@@ -176,54 +191,107 @@ async def inc_user_downloads(user_id: int) -> None:
         _save_data(data)
 
 
-# ================= КЛАВИАТУРЫ =================
-def main_menu_kb() -> InlineKeyboardMarkup:
+# ================= КЛАВИАТУРЫ И НАВИГАЦИЯ =================
+def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="⭐ Подписка", callback_data="menu_sub")],
+        [InlineKeyboardButton(text="💛 Поддержать автора", callback_data="menu_donate")],
+        [InlineKeyboardButton(text="🎵 Shazam", callback_data="shazam_help")],
+    ]
+    if is_any_admin(user_id):
+        rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="menu_admin")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def back_to_main_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="⭐ Подписка", callback_data="menu_sub")],
-            [InlineKeyboardButton(text="💛 Поддержать автора", callback_data="menu_donate")],
-            [InlineKeyboardButton(text="🎵 Shazam (справка)", callback_data="shazam_help")],
-        ]
+        inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")]]
     )
 
 
-# ================= СТАРТ И ТОП =================
+def main_menu_text(user_id: int) -> str:
+    if is_any_admin(user_id):
+        status = "👑 Админ (без лимитов)"
+    elif has_active_sub(user_id):
+        exp = datetime.fromtimestamp(get_sub_expiry(user_id)).strftime("%d.%m.%Y %H:%M")
+        status = f"✅ Подписка до <b>{exp}</b>"
+    else:
+        status = f"🆓 Лимит: <b>{DAILY_LIMIT}</b> скачиваний/сутки"
+
+    return (
+        "🎬 <b>Главное меню</b>\n"
+        f"Статус: {status}\n\n"
+        "Кидай ссылку на видео/трек — скачаю.\n"
+        "Или отправь голосовое, кружок, видео или аудио — определю трек."
+    )
+
+
+async def safe_edit(cb: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    try:
+        await cb.message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            await cb.message.answer(text, reply_markup=reply_markup, parse_mode="HTML")
+
+
+# ================= СТАРТ И НАВИГАЦИЯ =================
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     register_user(message)
     await message.answer(
-        "Привет! Кидай ссылку на видео/трек — скачаю.\n"
-        "А если нужно узнать песню — отправь голосовое, кружок, видео или аудио.",
-        reply_markup=main_menu_kb(),
+        main_menu_text(message.from_user.id),
+        reply_markup=main_menu_kb(message.from_user.id),
+        parse_mode="HTML",
     )
 
 
-@dp.message(Command("top"))
-async def cmd_top(message: Message):
-    data = _load_data()
-    users = sorted(
-        data["users"].items(),
-        key=lambda kv: int(kv[1].get("downloads", 0)),
-        reverse=True,
-    )[:10]
-    if not users:
-        await message.answer("Пока пусто.")
+@dp.callback_query(F.data == "menu_main")
+async def cb_menu_main(cb: CallbackQuery):
+    uid = cb.from_user.id
+    await safe_edit(cb, main_menu_text(uid), main_menu_kb(uid))
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "shazam_help")
+async def cb_shazam_help(cb: CallbackQuery):
+    await safe_edit(
+        cb,
+        "🎧 <b>Shazam</b>\n\n"
+        "Просто отправь в чат голосовое, кружок, видео или аудиофайл — "
+        "попробую распознать трек.",
+        back_to_main_kb(),
+    )
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "menu_admin")
+async def cb_menu_admin(cb: CallbackQuery):
+    if not is_any_admin(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
         return
+    data = _load_data()
+    text = (
+        "🛠 <b>Админ-панель</b>\n\n"
+        f"👥 Юзеров в базе: <b>{len(data['users'])}</b>\n"
+        f"⭐ Активных записей подписок: <b>{len(data['subs'])}</b>\n\n"
+        "Команды:\n"
+        "• <code>/users</code> — список пользователей\n"
+        "• <code>/importusers</code> — импорт списком (реплаем)\n"
+        "• <code>/top</code> — топ по скачиваниям\n"
+        "• <code>/givesub id дни</code> — выдать подписку\n"
+        "• <code>/removesub id</code> — забрать подписку\n"
+        "• <code>/addadmin id</code> / <code>/deladmin id</code>\n"
+        "• <code>/broadcast текст</code> — рассылка"
+    )
+    await safe_edit(cb, text, back_to_main_kb())
+    await cb.answer()
 
-    lines = ["🏆 <b>Топ-10 по скачиваниям:</b>", ""]
-    for i, (uid, info) in enumerate(users, start=1):
-        name = info.get("full_name") or uid
-        uname = f" (@{info['username']})" if info.get("username") else ""
-        cnt = int(info.get("downloads", 0))
-        lines.append(f"{i}. {name}{uname} — {cnt} шт. ({uid})")
-    await message.answer("\n".join(lines), parse_mode="HTML")
 
-
-# ================= МЕНЮ ПОДПИСКИ =================
+# ================= ПОДПИСКИ (TELEGRAM STARS) =================
 @dp.callback_query(F.data == "menu_sub")
 async def show_sub_menu(cb: CallbackQuery):
     uid = cb.from_user.id
-    if is_admin(uid):
+    if is_any_admin(uid):
         status = "👑 Админ (без лимитов)"
     elif has_active_sub(uid):
         exp = datetime.fromtimestamp(get_sub_expiry(uid)).strftime("%d.%m.%Y %H:%M")
@@ -241,12 +309,14 @@ async def show_sub_menu(cb: CallbackQuery):
         ]
         for key, plan in PLANS.items()
     ]
-    await cb.message.answer(
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")])
+
+    await safe_edit(
+        cb,
         "⭐ <b>Подписка без лимитов</b>\n\n"
         f"Статус: {status}\n"
         f"Без подписки действует лимит {DAILY_LIMIT} скачиваний в сутки.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-        parse_mode="HTML",
+        InlineKeyboardMarkup(inline_keyboard=rows),
     )
     await cb.answer()
 
@@ -270,19 +340,26 @@ async def send_sub_invoice(cb: CallbackQuery):
     await cb.answer()
 
 
-# ================= МЕНЮ ДОНАТОВ =================
+# ================= ДОНАТЫ (TELEGRAM STARS) =================
 @dp.callback_query(F.data == "menu_donate")
 async def show_donate_menu(cb: CallbackQuery):
     buttons = [
         InlineKeyboardButton(text=f"{amt} ⭐", callback_data=f"donate:{amt}")
         for amt in DONATE_AMOUNTS
     ]
-    await cb.message.answer(
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            buttons[:2],
+            buttons[2:],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")],
+        ]
+    )
+    await safe_edit(
+        cb,
         "💛 <b>Донаты</b>\n\n"
         "Очень благодарен за поддержку — @BaRaShKa_Be0 🙌\n"
         "Выбери сумму от 15 до 100 звёзд:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons[:2], buttons[2:]]),
-        parse_mode="HTML",
+        kb,
     )
     await cb.answer()
 
@@ -310,7 +387,6 @@ async def send_donate_invoice(cb: CallbackQuery):
     await cb.answer()
 
 
-# ================= ОПЛАТА TELEGRAM STARS =================
 @dp.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery):
     payload = query.invoice_payload.split(":")
@@ -358,7 +434,7 @@ async def successful_payment(message: Message):
 # ================= АДМИН-КОМАНДЫ =================
 @dp.message(Command("givesub"))
 async def cmd_givesub(message: Message):
-    if not is_admin(message.from_user.id):
+    if not is_any_admin(message.from_user.id):
         return
     args = (message.text or "").split()
     if len(args) != 3:
@@ -383,7 +459,7 @@ async def cmd_givesub(message: Message):
 
 @dp.message(Command("removesub"))
 async def cmd_removesub(message: Message):
-    if not is_admin(message.from_user.id):
+    if not is_any_admin(message.from_user.id):
         return
     args = (message.text or "").split()
     if len(args) != 2 or not args[1].lstrip("-").isdigit():
@@ -398,15 +474,132 @@ async def cmd_removesub(message: Message):
     )
 
 
+@dp.message(Command("addadmin"))
+async def cmd_addadmin(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    args = (message.text or "").split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Формат: <code>/addadmin user_id</code>", parse_mode="HTML")
+        return
+    uid = int(args[1])
+    async with STORAGE_LOCK:
+        data = _load_data()
+        if uid not in data["admins"]:
+            data["admins"].append(uid)
+            _save_data(data)
+    await message.answer(f"👑 Админ <code>{uid}</code> добавлен.", parse_mode="HTML")
+
+
+@dp.message(Command("deladmin"))
+async def cmd_deladmin(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    args = (message.text or "").split()
+    if len(args) != 2 or not args[1].isdigit():
+        await message.answer("Формат: <code>/deladmin user_id</code>", parse_mode="HTML")
+        return
+    uid = int(args[1])
+    async with STORAGE_LOCK:
+        data = _load_data()
+        if uid in data["admins"]:
+            data["admins"].remove(uid)
+            _save_data(data)
+    await message.answer(f"🗑 Админ <code>{uid}</code> удалён.", parse_mode="HTML")
+
+
+@dp.message(Command("users"))
+async def cmd_users(message: Message):
+    if not is_any_admin(message.from_user.id):
+        return
+    data = _load_data()
+    users = data.get("users", {})
+    if not users:
+        await message.answer("Список пользователей пуст.")
+        return
+
+    lines = [f"👥 Всего пользователей: <b>{len(users)}</b>", ""]
+    for i, (uid, info) in enumerate(users.items(), start=1):
+        name = info.get("full_name") or "Без имени"
+        uname = f"@{info['username']}" if info.get("username") else "без юзернейма"
+        lines.append(f"{i}. {name} ({uname}) — <code>{uid}</code>")
+
+    text = "\n".join(lines)
+    for chunk_start in range(0, len(text), 3800):
+        await message.answer(text[chunk_start : chunk_start + 3800], parse_mode="HTML")
+
+
+@dp.message(Command("importusers"))
+async def cmd_importusers(message: Message):
+    if not is_any_admin(message.from_user.id):
+        return
+    src = message.reply_to_message.text if (message.reply_to_message and message.reply_to_message.text) else ""
+    if not src:
+        await message.answer("Сделай реплай на сообщение со списком юзеров и напиши <code>/importusers</code>.", parse_mode="HTML")
+        return
+
+    imported = 0
+    async with STORAGE_LOCK:
+        data = _load_data()
+        for line in src.splitlines():
+            m = USER_LINE_RE.match(line.strip())
+            if not m:
+                continue
+            full_name, uname_raw, uid = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+            username = "" if "без юзернейма" in uname_raw else uname_raw.lstrip("@")
+            entry = data["users"].setdefault(uid, {"downloads": 0})
+            entry["full_name"] = full_name
+            entry["username"] = username
+            imported += 1
+        _save_data(data)
+
+    await message.answer(f"✅ Импортировано пользователей: <b>{imported}</b>", parse_mode="HTML")
+
+
+@dp.message(Command("top"))
+async def cmd_top(message: Message):
+    data = _load_data()
+    users = sorted(
+        data["users"].items(),
+        key=lambda kv: int(kv[1].get("downloads", 0)),
+        reverse=True,
+    )[:10]
+    if not users:
+        await message.answer("Пока пусто.")
+        return
+
+    lines = ["🏆 <b>Топ-10 по скачиваниям:</b>", ""]
+    for i, (uid, info) in enumerate(users, start=1):
+        name = info.get("full_name") or uid
+        uname = f" (@{info['username']})" if info.get("username") else ""
+        cnt = int(info.get("downloads", 0))
+        lines.append(f"{i}. {name}{uname} — {cnt} шт. (<code>{uid}</code>)")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(message: Message):
+    if not is_any_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await message.answer("Формат: <code>/broadcast текст</code>", parse_mode="HTML")
+        return
+    text = parts[1].strip()
+    data = _load_data()
+    ok = 0
+    fail = 0
+    for uid_str in list(data["users"].keys()):
+        try:
+            await bot.send_message(int(uid_str), text)
+            ok += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            fail += 1
+    await message.answer(f"📣 Рассылка завершена: ✅ {ok} / ❌ {fail}")
+
+
 # ================= SHAZAM =================
-@dp.callback_query(F.data == "shazam_help")
-async def shazam_help(cb: CallbackQuery):
-    await cb.message.answer(
-        "🎧 Отправь голосовое, кружок, видео или аудио — попробую определить трек."
-    )
-    await cb.answer()
-
-
 @dp.message(F.voice | F.audio | F.video | F.video_note)
 async def recognize_track(message: Message):
     register_user(message)
@@ -470,7 +663,7 @@ async def handle_url(message: Message):
         await message.answer(
             f"🚫 Лимит <b>{DAILY_LIMIT}</b> скачиваний на сегодня исчерпан.\n"
             "Нажми ⭐ Подписка, чтобы качать без лимитов.",
-            reply_markup=main_menu_kb(),
+            reply_markup=main_menu_kb(uid),
             parse_mode="HTML",
         )
         return
