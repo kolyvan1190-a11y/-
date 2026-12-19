@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 from datetime import date, datetime
 
 from aiogram import Bot, Dispatcher, F
@@ -24,7 +25,7 @@ import yt_dlp
 
 logging.basicConfig(level=logging.INFO)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9260089561:AAHa7zVTRqXN6AQRJ-dN7W67bIbt2BsQZAA")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 if not BOT_TOKEN:
     raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
 
@@ -52,6 +53,7 @@ shazam = Shazam()
 SHAZAM_SEM = asyncio.Semaphore(2)
 DL_SEM = asyncio.Semaphore(3)
 STORAGE_LOCK = asyncio.Lock()
+MEDIA_CACHE: dict[str, dict] = {}
 
 
 # ================= ХРАНЕНИЕ ДАННЫХ =================
@@ -206,6 +208,14 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
 def back_to_main_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="menu_main")]]
+    )
+
+
+def video_actions_kb(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎵 Вытащить звук", callback_data=f"mp3:{token}")]
+        ]
     )
 
 
@@ -535,7 +545,10 @@ async def cmd_importusers(message: Message):
         return
     src = message.reply_to_message.text if (message.reply_to_message and message.reply_to_message.text) else ""
     if not src:
-        await message.answer("Сделай реплай на сообщение со списком юзеров и напиши <code>/importusers</code>.", parse_mode="HTML")
+        await message.answer(
+            "Сделай реплай на сообщение со списком юзеров и напиши <code>/importusers</code>.",
+            parse_mode="HTML",
+        )
         return
 
     imported = 0
@@ -649,6 +662,33 @@ def _download_yt_dlp(url: str, out_dir: str) -> str:
         return path
 
 
+def _download_audio_mp3(url: str, out_dir: str) -> str:
+    os.makedirs(out_dir, exist_ok=True)
+    opts = {
+        "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "postprocessors": [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ],
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        base = os.path.splitext(ydl.prepare_filename(info))[0]
+        mp3_path = base + ".mp3"
+        if os.path.exists(mp3_path):
+            return mp3_path
+        files = [os.path.join(out_dir, f) for f in os.listdir(out_dir)]
+        if not files:
+            raise FileNotFoundError("Аудио не скачалось")
+        return max(files, key=os.path.getmtime)
+
+
 @dp.message(F.text.regexp(URL_RE))
 async def handle_url(message: Message):
     register_user(message)
@@ -673,14 +713,53 @@ async def handle_url(message: Message):
 
     try:
         async with DL_SEM:
-            with tempfile.TemporaryDirectory(dir=DOWNLOAD_DIR if os.path.exists(DOWNLOAD_DIR) else None) as tmpdir:
+            with tempfile.TemporaryDirectory(
+                dir=DOWNLOAD_DIR if os.path.exists(DOWNLOAD_DIR) else None
+            ) as tmpdir:
                 file_path = await asyncio.to_thread(_download_yt_dlp, url, tmpdir)
-                await message.answer_document(FSInputFile(file_path))
+                token = uuid.uuid4().hex[:12]
+                MEDIA_CACHE[token] = {"url": url, "uid": uid}
+                if len(MEDIA_CACHE) > 500:
+                    MEDIA_CACHE.pop(next(iter(MEDIA_CACHE)))
+
+                if file_path.lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
+                    await message.answer_video(
+                        FSInputFile(file_path),
+                        supports_streaming=True,
+                        reply_markup=video_actions_kb(token),
+                    )
+                else:
+                    await message.answer_document(
+                        FSInputFile(file_path),
+                        reply_markup=video_actions_kb(token),
+                    )
         await inc_user_downloads(uid)
         await status.delete()
     except Exception:
         await refund_limit(uid)
         await status.edit_text("⚠️ Не удалось скачать по ссылке.")
+
+
+@dp.callback_query(F.data.startswith("mp3:"))
+async def cb_extract_mp3(cb: CallbackQuery):
+    token = cb.data.split(":", 1)[1]
+    item = MEDIA_CACHE.get(token)
+    if not item:
+        await cb.answer("Ссылка устарела, кинь видео заново", show_alert=True)
+        return
+
+    await cb.answer("🎧 Вытаскиваю звук...")
+    status = await cb.message.answer("⏳ Конвертирую в MP3...")
+    try:
+        async with DL_SEM:
+            with tempfile.TemporaryDirectory(
+                dir=DOWNLOAD_DIR if os.path.exists(DOWNLOAD_DIR) else None
+            ) as tmpdir:
+                mp3_path = await asyncio.to_thread(_download_audio_mp3, item["url"], tmpdir)
+                await cb.message.answer_audio(FSInputFile(mp3_path))
+        await status.delete()
+    except Exception:
+        await status.edit_text("⚠️ Не удалось вытащить звук (проверь ffmpeg на Railway).")
 
 
 async def main():
